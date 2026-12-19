@@ -2,6 +2,7 @@ import streamlit as st
 import numpy as np
 import pandas as pd
 import requests
+import altair as alt
 from sklearn.ensemble import RandomForestRegressor
 
 
@@ -101,33 +102,114 @@ def get_solar_estimate(lat, lon, peak_power_kw, system_loss_pct=14):
 
 with tab1:
     st.header("Global Air Quality & Carbon Data")
+    st.caption(
+        "Annual mean PM2.5 and NO2 for cities worldwide (2018-2022), compiled from a primary "
+        "research dataset and the WHO Ambient Air Quality Database. The red dashed line marks "
+        "the WHO 2021 annual guideline for PM2.5 (5 μg/m³)."
+    )
+
+    WHO_PM25 = 5  # WHO 2021 annual PM2.5 guideline, μg/m³
 
     df = pd.read_csv("data.csv")
+    df["Year"] = pd.to_numeric(df["Year"], errors="coerce")
+    df = df.dropna(subset=["Year"])
 
+    # ---- Headline numbers ----
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Cities in dataset", f"{df['City'].nunique():,}")
+    m2.metric("Countries", f"{df['Country'].nunique():,}")
+    m3.metric("Years covered", f"{int(df['Year'].min())} to {int(df['Year'].max())}")
+    m4.metric("WHO PM2.5 guideline", f"{WHO_PM25} μg/m³")
+
+    # ---- Most polluted cities, latest reading for each city ----
+    snap = (
+        df.dropna(subset=["PM2.5"]).sort_values("Year").groupby("City").tail(1)
+        .rename(columns={"PM2.5": "PM25"})
+    )
+    top = snap.nlargest(10, "PM25")
+    st.write("### The 10 most polluted cities in the dataset (latest reading)")
+    bars = alt.Chart(top).mark_bar().encode(
+        x=alt.X("PM25:Q", title="PM2.5 (μg/m³)"),
+        y=alt.Y("City:N", sort="-x", title=None),
+        tooltip=["City", "Country", "Year", alt.Tooltip("PM25:Q", title="PM2.5", format=".1f")],
+    )
+    guide = alt.Chart(pd.DataFrame({"x": [WHO_PM25]})).mark_rule(
+        color="red", strokeDash=[6, 4]
+    ).encode(x="x:Q")
+    st.altair_chart(bars + guide, width="stretch")
+
+    st.divider()
+
+    # ---- Explore one city (defaults to Delhi if it is in the data) ----
+    st.write("### Explore a city")
+    countries = sorted(df["Country"].unique())
+    default_country = "India" if "India" in countries else countries[0]
     col1, col2 = st.columns(2)
     with col1:
-        country = st.selectbox("Select Country", options=sorted(df["Country"].unique()))
+        country = st.selectbox(
+            "Select Country", options=countries, index=countries.index(default_country)
+        )
     with col2:
         city_options = sorted(df.loc[df["Country"] == country, "City"].unique())
-        city = st.selectbox("Select City", options=city_options)
+        default_city = next(
+            (c for c in ["Delhi", "New Delhi"] if c in city_options), city_options[0]
+        )
+        city = st.selectbox(
+            "Select City", options=city_options, index=city_options.index(default_city)
+        )
 
     city_df = df[df["City"] == city].sort_values("Year")
 
+    latest_row = city_df.dropna(subset=["PM2.5"]).tail(1)
+    if not latest_row.empty:
+        v = float(latest_row["PM2.5"].iloc[0])
+        y = int(latest_row["Year"].iloc[0])
+        st.metric(
+            f"{city}: PM2.5 in {y}",
+            f"{v:.1f} μg/m³",
+            f"{v / WHO_PM25:.1f}x the WHO guideline",
+            delta_color="off",
+        )
+
     st.write(f"### PM2.5 Trends for {city}, {country}")
-    st.line_chart(city_df.set_index("Year")["PM2.5"])
+    city_plot = city_df.rename(columns={"PM2.5": "PM25"})[["Year", "PM25"]].dropna()
+    if not city_plot.empty:
+        line = alt.Chart(city_plot).mark_line(point=True).encode(
+            x=alt.X("Year:O", title="Year"),
+            y=alt.Y("PM25:Q", title="PM2.5 (μg/m³)"),
+            tooltip=["Year", alt.Tooltip("PM25:Q", title="PM2.5", format=".1f")],
+        )
+        rule = alt.Chart(pd.DataFrame({"y": [WHO_PM25]})).mark_rule(
+            color="red", strokeDash=[6, 4]
+        ).encode(y="y:Q")
+        st.altair_chart(line + rule, width="stretch")
+    else:
+        st.caption("No PM2.5 measurements available for this city in the dataset.")
 
     if "NO2" in city_df.columns and city_df["NO2"].notna().any():
         st.write(f"### NO2 Trends for {city}, {country}")
-        st.line_chart(city_df.set_index("Year")["NO2"])
+        no2_plot = city_df[["Year", "NO2"]].dropna()
+        no2_plot["Year"] = no2_plot["Year"].astype(int).astype(str)
+        st.line_chart(no2_plot.set_index("Year")["NO2"])
     else:
         st.caption("No NO2 measurements available for this city in the dataset.")
 
-    with st.expander("Compare multiple cities"):
-        compare_cities = st.multiselect("Select cities to compare", options=sorted(df["City"].unique()))
-        if compare_cities:
-            compare_df = df[df["City"].isin(compare_cities)]
-            pivoted = compare_df.pivot_table(index="Year", columns="City", values="PM2.5")
-            st.line_chart(pivoted)
+    st.divider()
+
+    # ---- Five-city story from the air quality report ----
+    st.write("### Compare cities")
+    all_cities = sorted(df["City"].unique())
+    story = [c for c in ["Delhi", "New Delhi", "Beijing", "London", "New York", "Tokyo"] if c in all_cities]
+    compare_cities = st.multiselect(
+        "Select cities to compare (starts with the cities from the air quality report)",
+        options=all_cities,
+        default=story,
+    )
+    if compare_cities:
+        compare_df = df[df["City"].isin(compare_cities)]
+        pivoted = compare_df.pivot_table(index="Year", columns="City", values="PM2.5")
+        pivoted.index = pivoted.index.astype(int).astype(str)
+        st.line_chart(pivoted)
 
     st.divider()
     st.write("### Live AQI Right Now")
