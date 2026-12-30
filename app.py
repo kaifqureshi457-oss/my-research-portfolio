@@ -48,20 +48,41 @@ def pvgis(tool, params, timeout=60):
     raise RuntimeError(" | ".join(errors))
 
 
-@st.cache_data(show_spinner=False)
+def backup_solar(lat, lon, kwp, year):
+    """Estimate hourly kWh from Open-Meteo sunlight data when PVGIS is unavailable."""
+    r = requests.get(
+        "https://archive-api.open-meteo.com/v1/archive",
+        params={"latitude": lat, "longitude": lon,
+                "start_date": f"{year}-01-01", "end_date": f"{year}-12-31",
+                "hourly": "global_tilted_irradiance",
+                "tilt": min(abs(lat), 90), "azimuth": 0 if lat >= 0 else 180},
+        timeout=60)
+    r.raise_for_status()
+    sun = r.json()["hourly"]["global_tilted_irradiance"]
+    # 0.80 is an assumed performance ratio (heat, wiring, inverter and dirt losses)
+    return [(v or 0) / 1000 * kwp * 0.80 for v in sun]
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
 def annual_solar(lat, lon, kwp):
-    data = pvgis("PVcalc", {"lat": lat, "lon": lon, "peakpower": kwp, "loss": 14,
-                            "optimalangles": 1, "outputformat": "json"})
-    return data["outputs"]["totals"]["fixed"]
+    try:
+        data = pvgis("PVcalc", {"lat": lat, "lon": lon, "peakpower": kwp, "loss": 14,
+                                "optimalangles": 1, "outputformat": "json"})
+        return data["outputs"]["totals"]["fixed"]["E_y"], "PVGIS"
+    except Exception:
+        return sum(backup_solar(lat, lon, kwp, 2020)), "Open-Meteo backup, 2020 weather"
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600)
 def hourly_solar(lat, lon, kwp, year):
-    data = pvgis("seriescalc", {
-        "lat": lat, "lon": lon, "peakpower": kwp, "loss": 14,
-        "pvcalculation": 1, "optimalangles": 1,
-        "startyear": year, "endyear": year, "outputformat": "json"})
-    return [h["P"] / 1000 for h in data["outputs"]["hourly"]]
+    try:
+        data = pvgis("seriescalc", {
+            "lat": lat, "lon": lon, "peakpower": kwp, "loss": 14,
+            "pvcalculation": 1, "optimalangles": 1,
+            "startyear": year, "endyear": year, "outputformat": "json"})
+        return [h["P"] / 1000 for h in data["outputs"]["hourly"]], "PVGIS"
+    except Exception:
+        return backup_solar(lat, lon, kwp, year), "Open-Meteo backup"
 
 
 def show_live(city):
@@ -228,10 +249,11 @@ with tab4:
         else:
             try:
                 with st.spinner("Getting solar data..."):
-                    totals = annual_solar(loc["lat"], loc["lon"], size)
-                st.session_state["estimate"] = (size, float(totals["E_y"]))
-                st.success(f"{loc['name']}, {loc['country']}: {totals['E_y']:,.0f} kWh per year "
-                           f"({totals.get('E_d', 0):.1f} kWh per day) for {size} kWp")
+                    kwh, source = annual_solar(loc["lat"], loc["lon"], size)
+                st.session_state["estimate"] = (size, float(kwh))
+                st.success(f"{loc['name']}, {loc['country']}: {kwh:,.0f} kWh per year "
+                           f"({kwh / 365:.1f} kWh per day) for {size} kWp")
+                st.caption(f"Solar data source: {source}.")
             except Exception as e:
                 st.error(f"Could not get a solar estimate. Details: {e}")
 
@@ -284,7 +306,7 @@ with tab5:
         else:
             try:
                 with st.spinner("Getting solar data..."):
-                    solar = hourly_solar(loc["lat"], loc["lon"], h_kwp, year)
+                    solar, source = hourly_solar(loc["lat"], loc["lon"], h_kwp, year)
             except Exception as e:
                 st.error(f"Could not get solar data. Details: {e}")
         if solar:
@@ -297,5 +319,4 @@ with tab5:
             c2.metric("Hourly, no battery", f"{coverage(solar, demand, 0):.0%}")
             c3.metric("Hourly, with battery", f"{coverage(solar, demand, battery):.0%}")
             st.caption("A simple estimate: made-up demand profile, approximate solar time, "
-                       "no battery power limit, no costs. Solar data: PVGIS "
-                       "(European Commission).")
+                       f"no battery power limit, no costs. Solar data: {source}.")
