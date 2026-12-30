@@ -1,72 +1,270 @@
+import os
+
+import altair as alt
 import numpy as np
+import pandas as pd
 import requests
 import streamlit as st
+
+st.set_page_config(page_title="Kaif Qureshi Research", layout="wide")
+st.title("Research Portfolio: Sustainable Policy & Carbon Finance")
+st.subheader("Author: Kaif Qureshi")
+
+WHO_PM25 = 5  # WHO 2021 annual PM2.5 guideline, µg/m³
+
+
+# ---------- Helpers ----------
+def get_json(url, params, timeout=15):
+    try:
+        r = requests.get(url, params=params, timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        return None
+
+
+def geocode_city(name):
+    data = get_json("https://geocoding-api.open-meteo.com/v1/search",
+                    {"name": name, "count": 1})
+    if not data or not data.get("results"):
+        return None
+    r = data["results"][0]
+    return {"lat": r["latitude"], "lon": r["longitude"],
+            "name": r["name"], "country": r.get("country", "")}
+
+
+def show_live(city):
+    loc = geocode_city(city)
+    data = loc and get_json(
+        "https://air-quality-api.open-meteo.com/v1/air-quality",
+        {"latitude": loc["lat"], "longitude": loc["lon"],
+         "current": "pm2_5,nitrogen_dioxide,us_aqi"})
+    if not data:
+        st.error("Could not get data. Try a nearby major city.")
+        return
+    cur = data.get("current", {})
+    st.success(f"Live data for {loc['name']}, {loc['country']}")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("PM2.5 (µg/m³)", cur.get("pm2_5"))
+    c2.metric("NO2 (µg/m³)", cur.get("nitrogen_dioxide"))
+    c3.metric("US AQI", cur.get("us_aqi"))
+
+
+def solar_totals(lat, lon, kwp):
+    data = get_json("https://re.jrc.ec.europa.eu/api/v5_2/PVcalc",
+                    {"lat": lat, "lon": lon, "peakpower": kwp, "loss": 14,
+                     "optimalangles": 1, "outputformat": "json"})
+    return (data or {}).get("outputs", {}).get("totals", {}).get("fixed")
 
 
 @st.cache_data(show_spinner=False)
 def hourly_solar(lat, lon, kwp, year):
-    """Hourly PV output (kWh) from PVGIS for one past weather year."""
     r = requests.get(
         "https://re.jrc.ec.europa.eu/api/v5_2/seriescalc",
         params={"lat": lat, "lon": lon, "peakpower": kwp, "loss": 14,
                 "pvcalculation": 1, "optimalangles": 1,
                 "startyear": year, "endyear": year, "outputformat": "json"},
-        timeout=60,
-    )
+        timeout=60)
     r.raise_for_status()
     return [h["P"] / 1000 for h in r.json()["outputs"]["hourly"]]
 
 
-def coverage(solar, demand, battery_kwh):
-    """Share of demand met by solar directly or through the battery."""
+def coverage(solar, demand, battery):
     stored = covered = 0.0
     for s, d in zip(solar, demand):
         direct = min(s, d)
-        stored = min(battery_kwh, stored + (s - direct) * 0.9)
+        stored = min(battery, stored + (s - direct) * 0.9)
         used = min(d - direct, stored)
         stored -= used
         covered += direct + used
     return covered / demand.sum()
 
 
-def render(geocode_city):
+def pdf_button(label, path):
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            st.download_button(label, f.read(), path, "application/pdf")
+    else:
+        st.info(f"{path} is not in the repository yet.")
+
+
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "Data Explorer", "Air Quality Research", "Carbon Credits Research",
+    "Solar & Carbon Calculator", "Hourly Solar Check"])
+
+# ---------- 1. Data explorer ----------
+with tab1:
+    st.header("Global Air Quality Data")
+    st.caption("Annual mean PM2.5 and NO2, 2018-2022. The red dashed line is the "
+               "WHO 2021 annual PM2.5 guideline (5 µg/m³). Values may differ from "
+               "those in the air quality paper, which uses some official city sources.")
+    df = None
+    try:
+        df = pd.read_csv("data.csv")
+        df["Year"] = pd.to_numeric(df["Year"], errors="coerce")
+        df = df.dropna(subset=["Year", "City", "Country"])
+        df["Year"] = df["Year"].astype(int)
+        df = df.rename(columns={"PM2.5": "PM25"})
+    except Exception as e:
+        st.error(f"Could not load data.csv: {e}")
+
+    if df is not None and not df.empty:
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Cities", f"{df['City'].nunique():,}")
+        m2.metric("Countries", f"{df['Country'].nunique():,}")
+        m3.metric("Years", f"{df['Year'].min()} to {df['Year'].max()}")
+        m4.metric("WHO PM2.5 guideline", f"{WHO_PM25} µg/m³")
+
+        top = (df.dropna(subset=["PM25"]).sort_values("Year")
+               .groupby("City").tail(1).nlargest(10, "PM25"))
+        st.write("### 10 most polluted cities (latest reading)")
+        bars = alt.Chart(top).mark_bar().encode(
+            x=alt.X("PM25:Q", title="PM2.5 (µg/m³)"),
+            y=alt.Y("City:N", sort="-x", title=None),
+            tooltip=["City", "Country", "Year", "PM25"])
+        line = alt.Chart(pd.DataFrame({"x": [WHO_PM25]})).mark_rule(
+            color="red", strokeDash=[6, 4]).encode(x="x:Q")
+        st.altair_chart(bars + line, width="stretch")
+
+        st.write("### Explore a city")
+        countries = sorted(df["Country"].unique())
+        c1, c2 = st.columns(2)
+        country = c1.selectbox("Country", countries,
+                               index=countries.index("India") if "India" in countries else 0)
+        cities = sorted(df.loc[df["Country"] == country, "City"].unique())
+        start = next((i for i, c in enumerate(cities) if c in ("Delhi", "New Delhi")), 0)
+        city = c2.selectbox("City", cities, index=start)
+        cdf = df[(df["City"] == city) & (df["Country"] == country)].sort_values("Year")
+
+        latest = cdf.dropna(subset=["PM25"]).tail(1)
+        if not latest.empty:
+            v = float(latest["PM25"].iloc[0])
+            st.metric(f"{city}: PM2.5 in {latest['Year'].iloc[0]}", f"{v:.1f} µg/m³",
+                      f"{v / WHO_PM25:.1f}x the WHO guideline", delta_color="off")
+        for col, name in (("PM25", "PM2.5"), ("NO2", "NO2")):
+            if col in cdf and cdf[col].notna().any():
+                st.write(f"### {name} trend for {city}")
+                st.altair_chart(alt.Chart(cdf.dropna(subset=[col])).mark_line(point=True).encode(
+                    x=alt.X("Year:O"), y=alt.Y(f"{col}:Q", title=f"{name} (µg/m³)"),
+                    tooltip=["Year", col]), width="stretch")
+
+        st.write("### Compare cities")
+        names = sorted(df["City"].unique())
+        picks = st.multiselect("Cities", names, default=[
+            c for c in ["Delhi", "New Delhi", "Beijing", "London", "New York", "Tokyo"]
+            if c in names])
+        sel = df[df["City"].isin(picks)].dropna(subset=["PM25"])
+        if not sel.empty:
+            table = sel.pivot_table(index="Year", columns="City", values="PM25")
+            table.index = table.index.astype(str)
+            st.line_chart(table)
+
+    st.write("### Live air quality")
+    st.caption("US EPA 0-500 AQI scale. Modelled data, not an official monitor reading.")
+    live_city = st.text_input("City name", "Delhi", key="live_city")
+    if st.button("Get live reading"):
+        show_live(live_city)
+
+    with st.expander("Data sources"):
+        st.markdown(
+            "Historical data: compiled from a primary research dataset and the WHO Ambient "
+            "Air Quality Database (2024 update, V6.1), licensed CC BY-NC-SA 3.0 IGO. Live "
+            "data: Open-Meteo Air Quality API, based on the Copernicus (CAMS) model.")
+
+# ---------- 2. Air quality paper ----------
+with tab2:
+    st.header("Urban Air Quality and Governance: Five Global Cities")
+    st.write("Annual PM2.5 and NO2 trends in New York, London, Delhi, Beijing and Tokyo, "
+             "2018-2022. Posted on SSRN.")
+    st.markdown("[SSRN page](https://doi.org/10.2139/ssrn.6339520)")
+    pdf_button("Download Air Quality Report", "kaif_qureshi_report.pdf")
+
+# ---------- 3. Carbon credits paper ----------
+with tab3:
+    st.header("Carbon Credits & Sustainability")
+    st.write("This study models how carbon credit revenue affects the payback period of a "
+             "representative 50 kW rural solar microgrid in Uttar Pradesh. Posted on SSRN.")
+    st.markdown("[SSRN page](https://doi.org/10.2139/ssrn.6703118)")
+    pdf_button("Download Carbon Credits Report", "carbon_credits_report.pdf")
+    with st.expander("Main results and limits"):
+        st.markdown(
+            "For a representative 50 kW microgrid, carbon revenue at USD 12.50/tCO2e shortens "
+            "gross simple payback from 5.6 to 4.9 years, and at USD 25/tCO2e to 4.4 years. "
+            "The gross figures exclude operation and maintenance, replacement, collection "
+            "losses and financing costs.")
+
+# ---------- 4. Solar and carbon calculator ----------
+with tab4:
+    st.header("Solar Potential & Carbon Credit Payback")
+    st.subheader("1. Solar generation")
+    place = st.text_input("City or location", "Lucknow")
+    size = st.number_input("System size (kWp)", 1.0, 1000.0, 5.0, 0.5)
+    if st.button("Estimate solar generation"):
+        loc = geocode_city(place)
+        totals = loc and solar_totals(loc["lat"], loc["lon"], size)
+        if totals and "E_y" in totals:
+            st.session_state["annual_kwh"] = float(totals["E_y"])
+            st.success(f"{loc['name']}, {loc['country']}: {totals['E_y']:,.0f} kWh per year "
+                       f"({totals.get('E_d', 0):.1f} kWh per day) for {size} kWp")
+        else:
+            st.error("Could not get a solar estimate. Try again or another city.")
+
+    st.subheader("2. Payback with and without carbon credits")
+    gen = st.number_input("Annual generation (kWh)", 0.0,
+                          value=st.session_state.get("annual_kwh", 7000.0), step=100.0)
+    cost = st.number_input("Total system cost (₹)", 1000.0, value=350000.0, step=5000.0)
+    tariff = st.number_input("Avoided electricity cost (₹/kWh)", 0.1, value=7.0, step=0.5)
+    price = st.number_input("Carbon credit price (USD/tCO2e)", 0.0, value=12.5, step=0.5)
+    factor = st.number_input("Grid emission factor (kgCO2/kWh)", 0.0, value=0.722,
+                             step=0.01, format="%.3f")
+    rate = st.number_input("Exchange rate (₹ per USD)", 1.0, value=83.0, step=0.5)
+    mrv = st.number_input("Verification (MRV) cost (₹/year)", 0.0, value=0.0, step=1000.0)
+    if st.button("Calculate payback"):
+        savings = gen * tariff
+        if savings <= 0:
+            st.error("Annual generation must be greater than zero.")
+        else:
+            tonnes = gen * factor / 1000
+            revenue = tonnes * price * rate
+            net = max(revenue - mrv, 0)
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Payback without credits", f"{cost / savings:.1f} years")
+            c2.metric("Payback with credits", f"{cost / (savings + net):.1f} years")
+            c3.metric("Net carbon income per year", f"₹{net:,.0f}")
+            st.caption(f"Avoided emissions: {tonnes:.1f} tCO2e per year. A gross estimate: "
+                       "maintenance, replacement and financing are not included. Set the "
+                       "system cost to match the system size.")
+
+# ---------- 5. Hourly solar check ----------
+with tab5:
     st.header("Yearly claim or hour by hour?")
     st.write("How much of your electricity use does solar really cover?")
-
-    city = st.text_input("City", "Delhi", key="h_city")
+    h_city = st.text_input("City", "Delhi", key="h_city")
     year = st.slider("Weather year", 2005, 2020, 2020)
-    kwp = st.number_input("Solar size (kWp)", 1.0, 100000.0, 100.0)
+    h_kwp = st.number_input("Solar size (kWp)", 1.0, 100000.0, 100.0)
     annual = st.number_input("Electricity use per year (kWh)", 1000.0, value=150000.0)
     shape = st.selectbox("Demand pattern (made up, for illustration)",
                          ["Same all day and night", "Mostly 9 am to 6 pm"])
     battery = st.number_input("Usable battery (kWh)", 0.0, value=100.0)
-
-    if not st.button("Compare", key="h_go"):
-        return
-    loc = geocode_city(city)
-    if not loc:
-        st.error("City not found.")
-        return
-    try:
-        solar = hourly_solar(loc["lat"], loc["lon"], kwp, year)
-    except Exception:
-        st.error("Could not get solar data from PVGIS. Please try again.")
-        return
-
-    # PVGIS uses UTC; shift by longitude to approximate local solar time
-    offset = loc["lon"] / 15
-    hours = (np.arange(len(solar)) + offset) % 24
-    if shape.startswith("Mostly"):
-        weights = np.where((hours >= 9) & (hours < 18), 3.0, 1.0)
-    else:
-        weights = np.ones(len(solar))
-    demand = weights / weights.sum() * annual
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Yearly claim", f"{min(sum(solar) / annual, 1):.0%}")
-    c2.metric("Hour by hour, no battery", f"{coverage(solar, demand, 0):.0%}")
-    c3.metric("Hour by hour, with battery", f"{coverage(solar, demand, battery):.0%}")
-    st.caption(
-        "A simple estimate. The demand profile is made up, the battery has no "
-        "power limit, and costs are not included. Solar data: PVGIS (European Commission)."
-    )
+    if st.button("Compare"):
+        loc = geocode_city(h_city)
+        solar = None
+        if loc:
+            try:
+                with st.spinner("Getting solar data..."):
+                    solar = hourly_solar(loc["lat"], loc["lon"], h_kwp, year)
+            except Exception:
+                pass
+        if not solar:
+            st.error("Could not get data for that city. Please try again.")
+        else:
+            hours = (np.arange(len(solar)) + loc["lon"] / 15) % 24
+            w = (np.where((hours >= 9) & (hours < 18), 3.0, 1.0)
+                 if shape.startswith("Mostly") else np.ones(len(solar)))
+            demand = w / w.sum() * annual
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Yearly claim", f"{min(sum(solar) / annual, 1):.0%}")
+            c2.metric("Hourly, no battery", f"{coverage(solar, demand, 0):.0%}")
+            c3.metric("Hourly, with battery", f"{coverage(solar, demand, battery):.0%}")
+            st.caption("A simple estimate: made-up demand profile, no battery power limit, "
+                       "no costs. Solar data: PVGIS (European Commission).")
